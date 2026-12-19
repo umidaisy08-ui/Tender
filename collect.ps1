@@ -210,6 +210,10 @@ try {
     foreach ($ref in 'ref_tender_public', 'ref_selection_public') {
         for ($off = 0; $off -lt 20000; $off += 100) {
             $j = Send-Json 'https://api.xt-xarid.uz/rpc' @{ id = 1; jsonrpc = '2.0'; method = 'ref'; params = @{ ref = $ref; op = 'read'; limit = 100; offset = $off; filters = @{ status = 'open' } } }
+            # Ответ без поля result = ошибка/блокировка площадки, а не «0 лотов»
+            if ($null -eq $j -or -not ($j.PSObject.Properties.Name -contains 'result')) {
+                throw "площадка вернула ошибку: $(if ($j.error) { $j.error.message } else { 'пустой ответ' })"
+            }
             $arr = @($j.result); if ($arr.Count -eq 0 -or $null -eq $arr[0]) { break }
             foreach ($x in $arr) {
                 $gm = @($x.meta.good_maps)
