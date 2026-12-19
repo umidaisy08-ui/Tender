@@ -12,7 +12,11 @@
 #   4. xarid.uzex.uz    — «Taklif so'rovi» (запрос предложений, УзРТСБ)
 #  Скрипт только ЧИТАЕТ открытые публичные данные, ничего не отправляет.
 # =====================================================================
-param([int]$Parallel = 12)
+#  Режим ПК в Узбекистане:  collect.ps1 -PushToGitHub
+#   Площадки xt-xarid.uz и xarid.uzex.uz не отвечают серверам GitHub (США),
+#   поэтому ПК собирает их сам и отправляет в репозиторий файл regional.json.
+#   Облачный сборщик берёт оттуда данные для площадок, которые ему недоступны.
+param([int]$Parallel = 12, [switch]$PushToGitHub, [string]$Repo = 'umidaisy08-ui/Tender')
 
 $ErrorActionPreference = 'Stop'
 # Журнал последнего запуска (удобно проверять автообновление)
@@ -209,7 +213,15 @@ try {
     $cnt = 0
     foreach ($ref in 'ref_tender_public', 'ref_selection_public') {
         for ($off = 0; $off -lt 20000; $off += 100) {
-            $j = Send-Json 'https://api.xt-xarid.uz/rpc' @{ id = 1; jsonrpc = '2.0'; method = 'ref'; params = @{ ref = $ref; op = 'read'; limit = 100; offset = $off; filters = @{ status = 'open' } } }
+            # xt-xarid ограничивает частоту запросов из-за рубежа (из США — 1 запрос в минуту).
+            # При ответе «Превышено ... количество запросов» ждём и повторяем (до 8 раз).
+            for ($try = 1; $try -le 8; $try++) {
+                $j = Send-Json 'https://api.xt-xarid.uz/rpc' @{ id = 1; jsonrpc = '2.0'; method = 'ref'; params = @{ ref = $ref; op = 'read'; limit = 100; offset = $off; filters = @{ status = 'open' } } }
+                if ($j.error -and ([string]$j.error.message) -match 'Превышено|количество запросов') {
+                    Write-Host "  xt-xarid: лимит запросов, жду 62 с (попытка $try/8)"
+                    Start-Sleep -Seconds 62
+                } else { break }
+            }
             # Ответ без поля result = ошибка/блокировка площадки, а не «0 лотов»
             if ($null -eq $j -or -not ($j.PSObject.Properties.Name -contains 'result')) {
                 throw "площадка вернула ошибку: $(if ($j.error) { $j.error.message } else { 'пустой ответ' })"
@@ -278,17 +290,48 @@ try {
     $meta.sources['xarid'] = $cnt
 } catch { $meta.errors += "xarid.uzex.uz: $($_.Exception.Message)"; Write-Warning $_ }
 
+# Снимок только что собранных (свежих) данных — для отправки с ПК
+$freshItems = @($out.ToArray())
+$freshSources = [ordered]@{}; foreach ($k in $meta.sources.Keys) { $freshSources[$k] = $meta.sources[$k] }
+
 # --- Защита от сбоев ---------------------------------------------------
 # Если площадка не ответила, оставляем её лоты из предыдущего успешного запуска,
 # чтобы автообновление при плохой связи не «обнуляло» приложение.
 $path = Join-Path $PSScriptRoot 'index.html'
 $html = [IO.File]::ReadAllText($path, $utf8)
 $failed = @('shaffof', 'etender', 'xt', 'xarid' | Where-Object { -not $meta.sources.Contains($_) })
+
+# 1) Сначала — свежие данные, присланные ПК из Узбекистана (regional.json, не старше 3 суток)
+$regPath = Join-Path $PSScriptRoot 'regional.json'
+if ($failed.Count -and (Test-Path $regPath)) {
+    try {
+        $reg = [IO.File]::ReadAllText($regPath, $utf8) | ConvertFrom-Json
+        $regTime = [datetime]::ParseExact($reg.generatedAt, 'yyyy-MM-ddTHH:mm:ss', $null)
+        $ageH = (([DateTime]::UtcNow.AddHours(5)) - $regTime).TotalHours
+        if ($ageH -le 72) {
+            foreach ($src in @($failed)) {
+                if (-not ($reg.sources.PSObject.Properties.Name -contains $src)) { continue }
+                $items = @($reg.items | Where-Object { $_.src -eq $src })
+                foreach ($k in $items) { [void]$out.Add($k) }
+                $meta.sources[$src] = "$($items.Count) (собрано с ПК в Узбекистане $($regTime.ToString('dd.MM HH:mm')))"
+                $failed = @($failed | Where-Object { $_ -ne $src })
+                Write-Host "  ${src}: взято $($items.Count) лотов из regional.json ($([int]$ageH) ч назад)"
+            }
+        } else { Write-Warning "regional.json устарел ($([int]$ageH) ч) — не используется" }
+    } catch { Write-Warning "Не удалось прочитать regional.json: $_" }
+}
+# Сообщения об ошибках для площадок, данные которых пришли с ПК, не показываем
+$okNames = @{ shaffof = 'shaffofxarid.uz'; etender = 'etender.uzex.uz'; xt = 'xt-xarid.uz'; xarid = 'xarid.uzex.uz' }
+$meta.errors = @($meta.errors | Where-Object { $e = $_; -not ($okNames.Keys | Where-Object { $failed -notcontains $_ -and $e -like "$($okNames[$_])*" }) })
+
+# 2) Если и этого нет — лоты из предыдущего обновления
 if ($failed.Count) {
     $m = [regex]::Match($html, 'window\.TENDERS = (.*);\s*\r?\n//</DATA>', [Text.RegularExpressions.RegexOptions]::Singleline)
     if ($m.Success) {
         try {
-            $old = @($m.Groups[1].Value.Replace('<\/', '</') | ConvertFrom-Json)
+            # В PowerShell 5.1 ConvertFrom-Json отдаёт массив одним объектом — разворачиваем его явно
+            $oldParsed = $m.Groups[1].Value.Replace('<\/', '</') | ConvertFrom-Json
+            $old = @($oldParsed | ForEach-Object { $_ })
             foreach ($src in $failed) {
                 $keep = @($old | Where-Object { $_.src -eq $src })
                 foreach ($k in $keep) { [void]$out.Add($k) }
@@ -321,4 +364,42 @@ $html = $html.Substring(0, $start + 8) + "`n" + $payload + "`n" + $html.Substrin
 Write-Host "Готово: $($out.Count) лотов -> $path"
 $meta.sources.GetEnumerator() | ForEach-Object { Write-Host ("  {0,-10} {1}" -f $_.Key, $_.Value) }
 if ($meta.errors.Count) { Write-Warning ("Ошибки: " + ($meta.errors -join '; ')) }
+
+# --- Режим ПК: отправка regional.json в репозиторий GitHub ---------------
+if ($PushToGitHub) {
+    try {
+        $tokFile = Join-Path $PSScriptRoot 'github-token.dat'
+        if (-not (Test-Path $tokFile)) { throw "нет файла github-token.dat — запустите «Сохранить токен GitHub.cmd»" }
+        # Токен хранится зашифрованным средствами Windows (DPAPI): расшифровать его может только этот пользователь на этом ПК
+        $sec = Get-Content $tokFile -Raw | ConvertTo-SecureString
+        $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+
+        $regObj = [ordered]@{ generatedAt = $meta.generatedAt; sources = $freshSources; items = $freshItems }
+        $regJson = $regObj | ConvertTo-Json -Depth 6 -Compress
+        [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'regional.json'), $regJson, $utf8)
+
+        $gh = New-Object System.Net.Http.HttpClient
+        $gh.Timeout = [TimeSpan]::FromSeconds(120)
+        $gh.DefaultRequestHeaders.Add('User-Agent', 'psd-tenders-pc')
+        $gh.DefaultRequestHeaders.Add('Accept', 'application/vnd.github+json')
+        $gh.DefaultRequestHeaders.Add('Authorization', "Bearer $token")
+        $api = "https://api.github.com/repos/$Repo/contents/regional.json"
+        $sha = $null
+        $r = $gh.GetAsync("$api`?ref=main").GetAwaiter().GetResult()
+        if ($r.IsSuccessStatusCode) { $sha = ($r.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json).sha }
+        elseif ([int]$r.StatusCode -ne 404) { throw "GitHub ответил $([int]$r.StatusCode) при чтении regional.json (проверьте токен)" }
+        $body = [ordered]@{
+            message = "Данные с ПК в Узбекистане $($meta.generatedAt)"
+            content = [Convert]::ToBase64String($utf8.GetBytes($regJson))
+            branch  = 'main'
+        }
+        if ($sha) { $body.sha = $sha }
+        $content = New-Object System.Net.Http.StringContent(($body | ConvertTo-Json -Compress), $utf8, 'application/json')
+        $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Put, $api)
+        $req.Content = $content
+        $r = $gh.SendAsync($req).GetAwaiter().GetResult()
+        if (-not $r.IsSuccessStatusCode) { throw "GitHub ответил $([int]$r.StatusCode): $($r.Content.ReadAsStringAsync().GetAwaiter().GetResult())" }
+        Write-Host "regional.json отправлен на GitHub ($($freshItems.Count) лотов) — облако пересоберёт сайт."
+    } catch { Write-Warning "Не удалось отправить данные на GitHub: $($_.Exception.Message)" }
+}
 try { Stop-Transcript | Out-Null } catch {}
