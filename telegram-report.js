@@ -110,14 +110,15 @@ const LIMIT = 3800;
 const messages = [lots.length ? head : head + "\n\nСегодня открытых лотов по г. Ташкенту нет."];
 let cur = "", n = 0;
 for (const d of dists) {
-  let block = "\n\n📍 <b>" + esc(d) + "</b> (" + byDist.get(d).length + ")";
+  let block = "\n\n📍 <b>" + esc(d) + "</b> (" + byDist.get(d).length + ")", has = false;
   for (const t of byDist.get(d)) {
     const lt = "\n\n" + lotText(t, n++);
-    if ((cur + block + lt).length > LIMIT && (cur + block).trim()) {
-      messages.push((cur + block).trim());
-      cur = ""; block = "📍 <b>" + esc(d) + "</b> (продолжение)";
+    if ((cur + block + lt).length > LIMIT && (cur + (has ? block : "")).trim()) {
+      if (has) { messages.push((cur + block).trim()); block = "📍 <b>" + esc(d) + "</b> (продолжение)"; }
+      else messages.push(cur.trim());   // заголовок района переносим в следующее сообщение вместе с лотами
+      cur = "";
     }
-    block += lt;
+    block += lt; has = true;
   }
   cur += block;
 }
