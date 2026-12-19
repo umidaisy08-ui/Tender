@@ -6,6 +6,8 @@ on:
   schedule:
     - cron: '0 12 * * *'   # 12:00 UTC = 17:00 по Ташкенту
   workflow_dispatch:        # кнопка «Run workflow» для запуска вручную
+  push:
+    paths: ['regional.json']  # ПК в Узбекистане прислал данные xt-xarid / xarid — пересобрать сайт
 
 permissions:
   contents: write
@@ -35,5 +37,6 @@ jobs:
             echo "Данные не изменились"
           else
             git commit -m "Обновление тендеров $(date -u -d '+5 hours' '+%Y-%m-%d %H:%M') (Ташкент)"
-            git push
+            # если за время сбора ПК прислал regional.json — подтягиваем и повторяем
+            for i in 1 2 3; do git pull --rebase -X theirs origin main && git push && break; sleep 5; done
           fi
