@@ -15,7 +15,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const SITE = "https://umidaisy08-ui.github.io/Tender/";
+const SITE = "https://tender-psd-uz.netlify.app/";
 const TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const DRY = process.argv.includes("--dry");   // --dry: только напечатать отчёт, не отправлять
 
